@@ -28,8 +28,7 @@ set(windows_ui
     src/windows/ui_style.cpp
     src/windows/settings_widgets.cpp
     src/windows/ui_images.cpp
-    "${UI_IMAGES_HEADER}"
-    "${RT64_PATH}/src/contrib/imgui/backends/imgui_impl_sdlrenderer2.cpp")
+    "${UI_IMAGES_HEADER}")
 target_sources(yoshis_story_recomp PRIVATE ${windows_ui} src/windows/overlay.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/generated/app_resources.rc" "${YOSHI_ICON}")
 target_include_directories(yoshis_story_recomp PRIVATE src src/windows
@@ -59,14 +58,15 @@ add_dependencies(yoshis_story_recomp yoshi_windows_dlls)
 
 if(BUILD_TESTING)
     add_executable(settings_window_test tests/settings_window_test.cpp src/launcher.cpp
-        src/controller_devices.cpp src/game_pause.cpp ${windows_ui})
+        src/controller_devices.cpp src/game_pause.cpp ${windows_ui}
+        "${RT64_PATH}/src/contrib/imgui/backends/imgui_impl_sdlrenderer2.cpp")
     target_include_directories(settings_window_test PRIVATE
         $<TARGET_PROPERTY:yoshis_story_recomp,INCLUDE_DIRECTORIES>)
     target_compile_definitions(settings_window_test PRIVATE HLSL_CPU FFX_GCC IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
     target_link_libraries(settings_window_test PRIVATE rt64 SDL2::SDL2 Threads::Threads dwmapi ole32 shell32 uuid)
     add_dependencies(settings_window_test yoshi_windows_dlls)
     add_test(NAME settings_window COMMAND settings_window_test)
-    add_test(NAME settings_window_reverse_ab COMMAND settings_window_test --reverse-ab)
+    add_test(NAME settings_window_remap COMMAND settings_window_test --remap)
     add_executable(windows_memory_test tests/windows_memory_test.cpp src/windows/windows_memory.cpp)
     target_include_directories(windows_memory_test PRIVATE src/windows)
     target_link_libraries(windows_memory_test PRIVATE onecore)

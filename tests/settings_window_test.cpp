@@ -1,6 +1,7 @@
-// Exercise both the in-game overlay and desktop dialogs without a ROM or GPU.
+// Exercise all settings entry points in one game window without a ROM or GPU.
 // The host below supplies audio/window hooks; SDL and ImGui are the real ones.
 #include "../src/windows/overlay.cpp"
+#include "backends/imgui_impl_sdlrenderer2.h"
 #include <iostream>
 #include <string_view>
 
@@ -8,10 +9,10 @@ SDL_Window* g_sdl_window = nullptr;
 std::filesystem::path g_settings_path;
 static input::Controllers controllers;
 static int quit_requests = 0;
-static SDL_JoystickID reversed_pad_id = -1;
+static bool remap_test = false;
 static SDL_Renderer* game_renderer = nullptr;
-static ImGuiContext* active_context() { return g_dialog_context ? g_dialog_context : g_game_context; }
-static bool settings_open() { return g_visible.load() && (g_ingame_visible.load() || g_dialog_window); }
+static bool settings_open() { return g_visible.load(); }
+static std::string_view help_title() { return g_help.title ? g_help.title : ""; }
 void apply_display_settings(RT64::Application*, bool) {}
 void audio_set_paused(bool) {}
 void audio_set_volume(float value) { g_settings.volume = value; }
@@ -41,7 +42,6 @@ static void frame(int count = 3) {
                 controllers.refresh(g_settings.controller);
             overlay::route_event(&event);
         }
-        g_dialog_last_frame = SDL_GetTicks64() - 17;
         // Observe the real queued exit action without terminating this test.
         if (g_menu_action.load() == Action::Quit) {
             ++quit_requests;
@@ -69,12 +69,6 @@ static void frame(int count = 3) {
     }
 }
 static void button(SDL_Joystick* pad, SDL_GameControllerButton button, bool down) {
-    // The test presses the printed label. Simulate a driver that sends
-    // the opposite SDL code, independently of the menu's own translation.
-    if (SDL_JoystickInstanceID(pad) == reversed_pad_id) {
-        if (button == SDL_CONTROLLER_BUTTON_A) button = SDL_CONTROLLER_BUTTON_B;
-        else if (button == SDL_CONTROLLER_BUTTON_B) button = SDL_CONTROLLER_BUTTON_A;
-    }
     require(SDL_JoystickSetVirtualButton(pad, button, down) == 0, "Set virtual button");
     SDL_JoystickUpdate();
     frame();
@@ -83,26 +77,62 @@ static void tap(SDL_Joystick* pad, SDL_GameControllerButton value) {
     button(pad, value, true);
     button(pad, value, false);
 }
+static void point_at(int x, int y, bool click = false) {
+    SDL_Event motion{};
+    motion.type = SDL_MOUSEMOTION;
+    motion.motion.windowID = SDL_GetWindowID(g_sdl_window);
+    motion.motion.x = x;
+    motion.motion.y = y;
+    SDL_PushEvent(&motion);
+    frame(2);
+    if (!click) return;
+    for (auto type : {SDL_MOUSEBUTTONDOWN, SDL_MOUSEBUTTONUP}) {
+        SDL_Event event{};
+        event.type = type;
+        event.button.windowID = motion.motion.windowID;
+        event.button.button = SDL_BUTTON_LEFT;
+        event.button.state = type == SDL_MOUSEBUTTONDOWN ? SDL_PRESSED : SDL_RELEASED;
+        event.button.x = x;
+        event.button.y = y;
+        SDL_PushEvent(&event);
+        frame();
+    }
+}
 static ImGuiID focused() {
-    ScopedContext context(active_context());
+    ScopedContext context(g_game_context);
     return ImGui::GetCurrentContext()->NavId;
+}
+static void check_row_outline() {
+    const auto* window = ImGui::GetCurrentContext()->NavWindow;
+    require(window != nullptr, "Focused settings list exists");
+    const auto& rect = window->NavRectRel[ImGuiNavLayer_Main];
+    // A clip right on the edge of the 4 px focus ring loses the outer pixels
+    // of the stroke when a renderer rounds its scissor to whole pixels.
+    for (const auto& cmd : window->DrawList->CmdBuffer) {
+        if (cmd.ElemCount && cmd.ClipRect.x <= window->Pos.x + rect.Min.x - 5 &&
+            cmd.ClipRect.y <= window->Pos.y + rect.Min.y - 5 &&
+            cmd.ClipRect.z >= window->Pos.x + rect.Max.x + 5 &&
+            cmd.ClipRect.w >= window->Pos.y + rect.Max.y + 5)
+            return;
+    }
+    require(false, "The focused row has room for the full outline on every side");
 }
 static void screenshot(const char* name) {
     if (!SDL_getenv("YOSHI_TEST_SCREENSHOTS")) return;
-    auto* renderer = g_dialog_window ? g_dialog_renderer : game_renderer;
+    auto* renderer = game_renderer;
     int w, h;
     SDL_GetRendererOutputSize(renderer, &w, &h);
     auto* surface = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_RGBA32);
     require(surface != nullptr, "Create screenshot");
     require(SDL_RenderReadPixels(renderer, nullptr, surface->format->format, surface->pixels, surface->pitch) == 0,
             "Read settings screenshot");
-    const std::string path = reversed_pad_id >= 0 ? std::string("reversed-") + name : name;
+    const std::string path = remap_test ? std::string("remap-") + name : name;
     require(SDL_SaveBMP(surface, path.c_str()) == 0, "Save settings screenshot");
     SDL_FreeSurface(surface);
 }
 
 int main(int argc, char** argv) {
-    const bool reversed_pad = argc == 2 && std::string_view(argv[1]) == "--reverse-ab";
+    remap_test = argc == 2 && std::string_view(argv[1]) == "--remap";
     SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software");
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -110,7 +140,7 @@ int main(int argc, char** argv) {
     g_sdl_window = SDL_CreateWindow("Settings test", 0, 0, 1040, 800, SDL_WINDOW_HIDDEN);
     require(g_sdl_window != nullptr, "Create host window");
     g_settings_path = std::filesystem::current_path() /
-        (reversed_pad ? "settings-reversed-test.ini" : "settings-window-test.ini");
+        (remap_test ? "settings-remap-test.ini" : "settings-window-test.ini");
     input_bindings_reset_defaults(g_settings.bindings);
     SDL_VirtualJoystickDesc desc{};
     desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
@@ -130,9 +160,13 @@ int main(int argc, char** argv) {
     }
     require(controllers.id() == SDL_JoystickInstanceID(pad), "Select the virtual controller");
     const auto pad_key = g_settings.controller;
-    if (reversed_pad) {
-        reversed_pad_id = controllers.id();
-        input_select_controller(""); // Test Automatic too.
+    if (remap_test) {
+        input_select_controller(""); // Exercise Automatic selection with a pre-existing Linux preference.
+        g_settings.reversed_ab.insert(pad_key);
+        require(settings_save(g_settings_path), "Save a profile shared with Linux");
+        g_settings = YoshiSettings{};
+        settings_load(g_settings_path);
+        require(g_settings.reversed_ab.contains(pad_key), "Read the saved legacy menu preference");
     }
     RT64::ApplicationConfiguration config{};
     config.detectDataPath = false;
@@ -156,8 +190,8 @@ int main(int argc, char** argv) {
         for (ImWchar ch = ' '; ch <= '~'; ++ch)
             require(font->FindGlyphNoFallback(ch) != nullptr, "Menu characters at every DPI");
     }
-    for (ImWchar ch = '0'; ch <= '9'; ++ch)
-        require(g_overlay_fonts.number->FindGlyphNoFallback(ch) != nullptr, "Volume display digits");
+    for (ImWchar ch = ' '; ch <= '~'; ++ch)
+        require(g_overlay_fonts.heading->FindGlyphNoFallback(ch) != nullptr, "Help heading characters");
     require(ImGui::GetDrawData()->TotalVtxCount > 0, "The windowed menu is visible");
     SDL_Event menuKey{};
     menuKey.type = SDL_KEYDOWN;
@@ -176,8 +210,8 @@ int main(int argc, char** argv) {
     button(pad, SDL_CONTROLLER_BUTTON_START, true);
     button(pad, SDL_CONTROLLER_BUTTON_BACK, true);
     require(settings_open() && game_pause::is_paused(), "Start + Back opens settings and pauses the game");
-    require(g_ingame_visible.load() && !g_dialog_window && !g_dialog_context,
-            "Start + Back must use the existing game window and ImGui context, without creating a dialog");
+    require(g_gamepad_hints && ImGui::GetCurrentContext() == g_game_context,
+            "Start + Back keeps the game context and shows controller prompts");
     require(SDL_GetWindowFromID(SDL_GetWindowID(g_sdl_window) + 1) == nullptr,
             "Opening the controller overlay must not create another SDL window");
     button(pad, SDL_CONTROLLER_BUTTON_START, false);
@@ -185,64 +219,63 @@ int main(int argc, char** argv) {
     SDL_SetWindowSize(g_sdl_window, 1040, 800);
     frame();
     require(focused() != 0, "First Video control receives focus automatically");
-    if (reversed_pad) {
-        tap(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-        tap(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
-        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-        const auto original = g_settings;
-        // Before correction the button marked B selects the switch.
-        button(pad, SDL_CONTROLLER_BUTTON_B, true);
-        frame(5);
-        require(g_settings.reversed_ab.contains(pad_key), "Reverse A/B is reachable by D-pad");
-        button(pad, SDL_CONTROLLER_BUTTON_B, false);
-        require(!ImGui::IsKeyDown(ImGuiKey_GamepadFaceDown) && !ImGui::IsKeyDown(ImGuiKey_GamepadFaceRight),
-                "Changing order while holding confirm releases both navigation keys");
-        require(g_saved_settings.reversed_ab.contains(pad_key), "Reversal alone triggers autosave");
-        auto expected = original;
-        expected.reversed_ab.insert(pad_key);
-        require(same_settings(g_settings, expected), "Correction preserves all gameplay bindings");
-        require(overlay::button_label(SDL_CONTROLLER_BUTTON_A, true) == SDL_CONTROLLER_BUTTON_B &&
-                overlay::button_label(SDL_CONTROLLER_BUTTON_B, true) == SDL_CONTROLLER_BUTTON_A &&
-                overlay::button_label(SDL_CONTROLLER_BUTTON_X, true) == SDL_CONTROLLER_BUTTON_X &&
-                overlay::button_label(SDL_CONTROLLER_BUTTON_Y, true) == SDL_CONTROLLER_BUTTON_Y,
-                "Only A and B change labels");
-        screenshot("settings-labels.bmp");
-        tap(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-        tap(pad, SDL_CONTROLLER_BUTTON_LEFTSHOULDER);
-    }
     const auto initialFocus = focused();
-    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-    require(focused() != initialFocus, "D-pad moves between settings");
+    require(help_title() == "Window mode", "First description matches the focused Video setting");
+    check_row_outline();
     screenshot("settings-video.bmp");
-
-    // Reach resolution from the window-mode row and open its dropdown.
+    SDL_SetWindowSize(g_sdl_window, 640, 480);
+    frame();
+    require(g_overlay_size.x <= 640 && g_overlay_size.y <= 480 &&
+            ImGui::GetCurrentContext()->NavWindow->ScrollMax.x == 0,
+            "Small windows fit both columns without horizontal scrolling");
+    check_row_outline();
+    require(sw::row_gap(5) * sw::scale() >= 5.99f, "Adjacent rows leave space for the focus ring");
+    screenshot("settings-640.bmp");
+    SDL_SetWindowSize(g_sdl_window, 1040, 800);
+    frame();
     tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    require(focused() != initialFocus && help_title() == "Resolution", "Down changes row and description");
+    const auto originalResolution = resolution_index(g_settings);
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    require(resolution_index(g_settings) != originalResolution && help_title() == "Resolution",
+            "Right adjusts the selected value in place");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    require(resolution_index(g_settings) == originalResolution, "Left restores the previous value");
     tap(pad, SDL_CONTROLLER_BUTTON_A);
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
                 "A opens the focused resolution dropdown");
     }
     tap(pad, SDL_CONTROLLER_BUTTON_B);
     require(settings_open(), "B dismisses dropdown without closing settings");
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel),
                 "B dismissed dropdown");
     }
 
+    // Supersampling is disabled while Fit window is selected.
+    for (int i = 0; i < 5; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    require(help_title() == "Overscan crop", "D-pad skips disabled rows");
+    const int oldCrop = g_settings.crop;
+    tap(pad, SDL_CONTROLLER_BUTTON_A);
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    require(g_settings.crop == oldCrop + 1, "One step increases the crop by a single pixel");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    tap(pad, SDL_CONTROLLER_BUTTON_B);
+    require(g_settings.crop == oldCrop && settings_open(), "Finish editing without closing the overlay");
     tap(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
     require(g_active == int(Page::Audio), "RB changes to Audio");
     int w, h;
     SDL_GetWindowSize(g_sdl_window, &w, &h);
     require(w == 1040 && h == 800, "Tabs keep a stable window size");
-    tap(pad, SDL_CONTROLLER_BUTTON_A);
+    require(help_title() == "Master volume", "Audio tab starts at volume");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
     require(g_settings.volume < 1.f, "Controller changes volume");
-    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
     tap(pad, SDL_CONTROLLER_BUTTON_A);
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(ImGui::IsAnyItemActive(), "A starts slider editing");
     }
     const float volume = g_settings.volume;
@@ -254,31 +287,60 @@ int main(int argc, char** argv) {
 
     tap(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
     require(g_active == int(Page::Controls) && focused(), "RB opens Controls with focus");
+    require(help_title() == "Active controller", "Controls tab starts at the active device");
+    screenshot("settings-devices.bmp");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    require(help_title() == "Dead zone", "Stick settings immediately follow the device selector");
+    const float oldDeadzone = g_settings.bindings.deadzone;
+    tap(pad, SDL_CONTROLLER_BUTTON_A);
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
+    require(std::fabs(g_settings.bindings.deadzone - oldDeadzone - .01f) < .0001f,
+            "One step increases the dead zone by 0.01");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    tap(pad, SDL_CONTROLLER_BUTTON_B);
+    for (int i = 0; i < 3; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+    require(help_title() == "A button", "Binding grid follows device and analog settings");
     tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
     tap(pad, SDL_CONTROLLER_BUTTON_A);
     require(g_capture_target == CaptureTarget::Controller, "A starts controller rebinding");
     tap(pad, SDL_CONTROLLER_BUTTON_BACK);
     require(g_capture_target == CaptureTarget::None && settings_open(), "Back cancels rebinding without closing");
-    if (reversed_pad) {
-        tap(pad, SDL_CONTROLLER_BUTTON_A);
-        tap(pad, SDL_CONTROLLER_BUTTON_A);
-        require(g_settings.bindings.actions[0].btn == SDL_CONTROLLER_BUTTON_B, "Capture raw A input");
-        tap(pad, SDL_CONTROLLER_BUTTON_A);
-        tap(pad, SDL_CONTROLLER_BUTTON_B);
-        require(settings_open() && g_settings.bindings.actions[0].btn == SDL_CONTROLLER_BUTTON_A,
-                "Capture raw B input instead of backing out");
-    }
+    const auto before = g_settings;
+    const auto jump = remap_test ? SDL_CONTROLLER_BUTTON_B : SDL_CONTROLLER_BUTTON_Y;
     tap(pad, SDL_CONTROLLER_BUTTON_A);
-    tap(pad, SDL_CONTROLLER_BUTTON_X);
-    require(g_settings.bindings.actions[0].btn == SDL_CONTROLLER_BUTTON_X, "Controller binding changes");
+    tap(pad, jump);
+    auto expected = before;
+    expected.bindings.actions[int(N64Action::A)].bind_button(jump);
+    require(settings_open() && g_capture_target == CaptureTarget::None && same_settings(g_settings, expected),
+            "Assigning the A row changes only that gameplay action, even when capturing B");
+    if (remap_test) {
+        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        require(help_title() == "B button", "Down moves to B in the controller column");
+        tap(pad, SDL_CONTROLLER_BUTTON_A);
+        require(g_capture_target == CaptureTarget::Controller, "A still selects after remapping gameplay A");
+        tap(pad, SDL_CONTROLLER_BUTTON_A);
+        expected.bindings.actions[int(N64Action::B)].bind_button(SDL_CONTROLLER_BUTTON_A);
+        require(settings_open() && same_settings(g_settings, expected),
+                "The B row assigns A independently, without moving any other action");
+        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_UP);
+        require(help_title() == "A button", "Return to the remapped A row");
+    }
+    frame(6);
+    require(same_settings(g_saved_settings, expected), "Game bindings autosave while the overlay is open");
     screenshot("settings-controls.bmp");
     for (int i = 0; i < 17; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         auto* window = ImGui::GetCurrentContext()->NavWindow;
         require(window && window->Scroll.y > 0, "Controller navigation scrolls the full binding list");
         require(ImGui::FindWindowByName("##native-settings")->Scroll.y == 0, "Header stays fixed during navigation");
     }
+    // Navigate back up after scrolling through the bindings. The first
+    // control must bring its section heading back into view as well.
+    for (int i = 0; i < 21; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_UP);
+    require(help_title() == "Active controller", "Navigation returns to the first controller setting");
+    require(ImGui::GetCurrentContext()->NavWindow->Scroll.y == 0, "Controller heading is fully visible on return");
+    screenshot("settings-return-top.bmp");
     SDL_SetWindowSize(g_sdl_window, 760, 560);
     frame();
     screenshot("settings-small.bmp");
@@ -287,26 +349,22 @@ int main(int argc, char** argv) {
     tap(pad, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER);
     require(g_active == int(Page::About), "RB opens About");
     screenshot("settings-about.bmp");
-    for (int i = 0; i < 4; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
-    {
-        ScopedContext context(active_context());
-        auto* root = ImGui::FindWindowByName("##native-settings");
-        const auto credits = ImHashStr("##button", 0, ImHashStr("##about-details", 0, root->ID));
-        require(focused() == credits, "Credits button is reachable without opening an external link");
+    for (const char* title : {"RT64 renderer", "N64ModernRuntime", "Credits & shortcuts"}) {
+        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
+        require(help_title() == title, "About shows the three projects followed by credits");
     }
     tap(pad, SDL_CONTROLLER_BUTTON_A);
     require(g_about_details, "A opens credits");
     for (int i = 0; i < 4; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(ImGui::GetCurrentContext()->NavWindow->Scroll.y > 0, "Controller scrolls the credits page");
     }
     tap(pad, SDL_CONTROLLER_BUTTON_B);
     require(!g_about_details && settings_open(), "B returns from credits to About");
     for (int i = 0; i < 4; ++i) tap(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN);
-    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         auto* root = ImGui::FindWindowByName("##native-settings");
         const auto quit = ImHashStr("##button", 0, ImHashStr("##quit", 0, root->ID));
         require(focused() == quit, "Quit is reachable beside Return to game");
@@ -350,20 +408,40 @@ int main(int argc, char** argv) {
     button(pad, SDL_CONTROLLER_BUTTON_BACK, false);
     button(pad, SDL_CONTROLLER_BUTTON_START, false);
     require(!overlay::is_visible() && !game_pause::is_paused(), "Releasing closing chord resumes input");
+    button(pad, SDL_CONTROLLER_BUTTON_BACK, true);
+    button(pad, SDL_CONTROLLER_BUTTON_START, true);
+    require(settings_open() && game_pause::is_paused() && g_gamepad_hints,
+            "Back followed by Start opens the same overlay");
+    button(pad, SDL_CONTROLLER_BUTTON_START, false);
+    button(pad, SDL_CONTROLLER_BUTTON_BACK, false);
+    require(settings_open(), "Releasing the opening chord leaves settings open");
+    tap(pad, SDL_CONTROLLER_BUTTON_B);
+    require(!settings_open() && !game_pause::is_paused(), "B returns to play after Back + Start");
     const auto savedVolume = g_settings.volume;
     g_settings = YoshiSettings{};
     settings_load(g_settings_path);
     require(std::fabs(g_settings.volume - savedVolume) < .001f &&
-            g_settings.bindings.actions[0].btn == SDL_CONTROLLER_BUTTON_X, "Volume and rebinding persist");
-
-    require(g_settings.reversed_ab.contains(pad_key) == reversed_pad, "Menu order persists by device");
+            g_settings.bindings.actions[int(N64Action::A)].btn == jump &&
+            g_settings.bindings.actions[int(N64Action::B)].btn == expected.bindings.actions[int(N64Action::B)].btn,
+            "Both gameplay bindings and volume persist");
+    // Poll the virtual SDL pad through the same binding evaluator used by the game.
+    auto gameplay = [&](SDL_GameControllerButton which) {
+        button(pad, which, true);
+        const auto state = input::sample_controller(g_settings.bindings, controllers.state());
+        button(pad, which, false);
+        return state.buttons;
+    };
+    require(gameplay(jump) == 0x8000, "The chosen controller button sends only N64 A");
+    require(gameplay(remap_test ? SDL_CONTROLLER_BUTTON_A : SDL_CONTROLLER_BUTTON_X) == 0x4000,
+            "The selected gameplay B button sends only N64 B");
+    require(!settings_open(), "Gameplay A and B do not reopen settings");
     open_page(Page::Audio);
     frame();
-    require(g_dialog_window != nullptr, "Desktop audio settings open");
-    tap(pad, SDL_CONTROLLER_BUTTON_A);
-    require(g_settings.volume < savedVolume, "A selects in desktop settings");
+    require(settings_open() && g_active == int(Page::Audio), "Audio menu opens the in-game Audio tab");
+    tap(pad, SDL_CONTROLLER_BUTTON_DPAD_LEFT);
+    require(g_settings.volume < savedVolume, "Changing audio works from the menu bar too");
     tap(pad, SDL_CONTROLLER_BUTTON_B);
-    require(!settings_open(), "B closes desktop settings");
+    require(!settings_open(), "B closes settings opened through the menu bar");
     game_pause::toggle_manual();
     tap(pad, SDL_CONTROLLER_BUTTON_BACK);
     require(settings_open(), "Back tap still opens unified settings");
@@ -385,41 +463,33 @@ int main(int argc, char** argv) {
     SDL_JoystickUpdate();
     frame();
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown), "Releasing stick preserves held D-pad input");
     }
     button(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, false);
     tap(pad, SDL_CONTROLLER_BUTTON_B);
     require(!settings_open() && game_pause::is_paused(), "Closing settings preserves a manual pause");
 
-    if (reversed_pad) {
+    if (remap_test) {
         desc.name = "Second controller";
         const int second = SDL_JoystickAttachVirtualEx(&desc);
         require(second >= 0, "Attach second controller");
         auto* other = SDL_JoystickOpen(second);
         require(other != nullptr, "Open second controller");
         frame();
-        const auto other_key = overlay::device_key(input_controllers(), SDL_JoystickInstanceID(other));
-        require(!other_key.empty() && other_key != pad_key, "Independent controller keys");
-        input_select_controller(other_key);
+        const auto other_id = SDL_JoystickInstanceID(other);
+        for (const auto& device : input_controllers())
+            if (device.id == other_id) input_select_controller(device.key);
+        require(controllers.id() == other_id, "Select second controller");
+        tap(pad, SDL_CONTROLLER_BUTTON_BACK);
+        require(!settings_open(), "Unselected controller cannot open settings");
         tap(other, SDL_CONTROLLER_BUTTON_BACK);
         require(settings_open(), "Second pad opens settings");
         tap(other, SDL_CONTROLLER_BUTTON_B);
-        require(!settings_open(), "Second pad keeps its standard B button");
+        require(!settings_open(), "B backs out on the second controller too");
         input_select_controller(pad_key);
         SDL_JoystickClose(other);
         SDL_JoystickDetachVirtual(second);
-
-        open_page(Page::Controls);
-        frame();
-        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-        tap(pad, SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-        tap(pad, SDL_CONTROLLER_BUTTON_A);
-        require(settings_open() && g_settings.reversed_ab.empty(), "Original pad can turn reversal off");
-        tap(pad, SDL_CONTROLLER_BUTTON_A); // Printed A now sends the standard Back action.
-        require(!settings_open(), "Standard order takes effect immediately");
-        settings_load(g_settings_path);
-        require(g_settings.reversed_ab.empty(), "Turning off reversal persists");
     }
     tap(pad, SDL_CONTROLLER_BUTTON_BACK);
     button(pad, SDL_CONTROLLER_BUTTON_DPAD_DOWN, true);
@@ -429,7 +499,7 @@ int main(int argc, char** argv) {
     frame();
     require(settings_open() && !g_shortcut_blocks_input.load(), "Disconnect clears a held settings chord");
     {
-        ScopedContext context(active_context());
+        ScopedContext context(g_game_context);
         require(!ImGui::IsKeyDown(ImGuiKey_GamepadDpadDown), "Disconnect releases navigation buttons");
     }
     SDL_Event escape{};
@@ -440,20 +510,48 @@ int main(int argc, char** argv) {
     SDL_PushEvent(&escape);
     frame();
     require(!settings_open(), "Keyboard can close settings after controller disconnect");
-    // Desktop menu entries should open a separate, owned settings window.
+    // Each menu entry opens its own tab in the game, even without a controller.
+    game_pause::toggle_manual();
+    const char* titles[] = {"Window mode", "Master volume", "Active controller", "Project"};
     for (int page = 0; page < int(Page::Count); ++page) {
         open_page(Page(page));
         frame();
-        require(g_dialog_window && g_dialog_context != g_game_context && !g_ingame_visible.load(),
-                "Desktop menu keeps its separate settings window");
-        require(SDL_GetWindowID(g_dialog_window) != SDL_GetWindowID(g_sdl_window) && g_active == page,
-                "Desktop dialog opens the requested page");
-        if (page == int(Page::About)) screenshot("settings-desktop.bmp");
-        escape.key.windowID = SDL_GetWindowID(g_dialog_window);
+        require(ImGui::GetCurrentContext() == g_game_context &&
+                SDL_GetWindowFromID(SDL_GetWindowID(g_sdl_window) + 1) == nullptr,
+                "No settings entry point creates a second SDL window or ImGui context");
+        require(settings_open() && game_pause::is_paused() && g_active == page && help_title() == titles[page],
+                "Menu opens the requested tab with its first description");
+        if (page == int(Page::Controls)) screenshot("settings-no-controller.bmp");
         SDL_PushEvent(&escape);
         frame();
-        require(!settings_open() && !g_dialog_window, "Escape closes desktop dialog");
+        require(!settings_open() && !game_pause::is_paused(), "Escape closes the overlay and restores play");
     }
+    SDL_PushEvent(&escape);
+    frame();
+    require(settings_open() && !g_gamepad_hints, "Esc opens the same overlay with keyboard hints");
+    SDL_PushEvent(&escape);
+    frame();
+    // The dummy display is 1040 x 800 at 100% DPI. Click through the actual
+    // menu bar and then use the overlay with a pointer, just as a desktop user would.
+    point_at(168, 12, true);
+    require(g_menu_open.load(), "Click on Video opens its menu");
+    point_at(190, 39, true);
+    require(settings_open() && g_active == int(Page::Display), "Video settings opens the in-game Video tab");
+    point_at(150, 263);
+    require(help_title() == "Resolution", "Pointer hover updates the description");
+    point_at(420, 120, true);
+    require(g_active == int(Page::Audio) && help_title() == "Master volume",
+            "Clicking a tab changes the list and description");
+    const bool beforeMute = g_settings.muted;
+    point_at(126, 274, true);
+    require(g_settings.muted != beforeMute && help_title() == "Mute", "Clicking a switch label changes its value");
+    point_at(126, 274, true);
+    require(g_settings.muted == beforeMute, "Second click restores mute");
+    point_at(910, 720, true);
+    require(!settings_open() && !game_pause::is_paused(), "Return to game closes the overlay");
+    require(SDL_GetWindowFromID(SDL_GetWindowID(g_sdl_window) + 1) == nullptr,
+            "Pointer navigation never creates a second window");
+
     const int prior_quit_requests = quit_requests;
     SDL_Event close{};
     close.type = SDL_WINDOWEVENT;
@@ -470,5 +568,5 @@ int main(int argc, char** argv) {
     SDL_DestroyRenderer(game_renderer);
     SDL_DestroyWindow(g_sdl_window);
     std::filesystem::remove(g_settings_path);
-    std::cout << "In-game overlay, separate desktop dialogs, controller navigation, editing, persistence and pause passed.\n";
+    std::cout << "Unified settings overlay, menu shortcuts, controller navigation, editing, persistence and pause passed.\n";
 }

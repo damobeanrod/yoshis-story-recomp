@@ -32,7 +32,7 @@ struct YoshiSettings {
     bool muted = false;     // silences output without losing the volume level
     InputBindings bindings;             // keyboard and controller button mappings
     std::string controller;             // empty for automatic selection
-    std::set<std::string> reversed_ab;  // device keys, independent of gameplay bindings
+    std::set<std::string> reversed_ab;  // Linux menu preference, preserved in shared profiles
 };
 
 extern YoshiSettings g_settings;
@@ -76,7 +76,7 @@ void input_select_controller(const std::string& key);
 void request_window_mode(WindowMode mode);
 
 #ifdef _WIN32
-// The desktop settings view runs on the same thread as SDL's live device.
+// The settings overlay runs on the same thread as SDL's live device.
 const char* input_current_controller_name();
 SDL_GameControllerType input_current_controller_type();
 #endif
